@@ -1,0 +1,152 @@
+--- C:/Users/Administrator/.pi/patches/deepseek.ts.orig.bak	2026-12-18 00:33:25.622511400 +0800
++++ C:/Users/Administrator/.pi/packages/pi-models-access-fixed/extensions/deepseek.ts	2026-12-18 10:39:25.881928900 +0800
+@@ -109,6 +109,15 @@
+ 
+ const KNOWN_MODELS: KnownModelDef[] = [
+ 	{
++		id: "deepseek-flash",
++		name: "DeepSeek-V4.1-Flash-1214",
++		vision: true,
++		cost: {
++			offPeak: { input: 0.22, output: 0.66, cacheRead: 0.007, cacheWrite: 0 },
++			peak: { input: 0.44, output: 1.32, cacheRead: 0.014, cacheWrite: 0 },
++		},
++	},
++	{
+ 		id: "deepseek-v4-flash",
+ 		name: "DeepSeek V4 Flash",
+ 		cost: {
+@@ -118,7 +127,7 @@
+ 	},
+ 	{
+ 		id: "deepseek-v4-pro",
+-		name: "DeepSeek V4 Pro",
++		name: "DeepSeek-V4-Pro-0813",
+ 		cost: {
+ 			offPeak: { input: 0.66, output: 1.98, cacheRead: 0.022, cacheWrite: 0 },
+ 			peak: { input: 1.32, output: 3.96, cacheRead: 0.044, cacheWrite: 0 },
+@@ -205,8 +214,17 @@
+ interface ModelsCache {
+ 	fetchedAt: number;
+ 	ids: string[];
++	vision?: Record<string, boolean>;
++	names?: Record<string, string>;
+ }
+ 
++// /models 返回的 input_modalities 能力表 (id → 是否支持 image)。
++// 缺失时回落到 KNOWN_MODELS / id 命名规则。
++const apiVisionById = new Map<string, boolean>();
++// /models 的展示名 (name + client_metadata.deepseek-harness.badge.text)。
++// 仅用于 KNOWN_MODELS 里没有的新 id, 避免名字退化成 prettyName。
++const apiNameById = new Map<string, string>();
++
+ // Live fetch — returns null on any failure so callers can fall back.
+ async function fetchModelIds(apiKey: string, baseUrl: string): Promise<string[] | null> {
+ 	const ctrl = new AbortController();
+@@ -217,8 +235,24 @@
+ 			signal: ctrl.signal,
+ 		});
+ 		if (!res.ok) return null;
+-		const json = (await res.json()) as { data?: { id?: string }[] };
+-		const ids = (json.data ?? []).map((m) => m.id).filter((id): id is string => !!id);
++		const json = (await res.json()) as {
++			data?: {
++				id?: string;
++				name?: string;
++				input_modalities?: string[];
++				client_metadata?: { "deepseek-harness"?: { badge?: { text?: string } } };
++			}[];
++		};
++		const rows = json.data ?? [];
++		for (const m of rows) {
++			if (!m.id) continue;
++			if (Array.isArray(m.input_modalities)) {
++				apiVisionById.set(m.id, m.input_modalities.includes("image"));
++			}
++			const badge = m.client_metadata?.["deepseek-harness"]?.badge?.text;
++			if (m.name) apiNameById.set(m.id, badge ? m.name + "-" + badge : m.name);
++		}
++		const ids = rows.map((m) => m.id).filter((id): id is string => !!id);
+ 		return ids.length ? ids : null;
+ 	} catch {
+ 		return null;
+@@ -241,8 +275,17 @@
+ ): Promise<string[]> {
+ 	// Not logged in: never touch the network at startup (no /models request, no
+ 	// warn). Return the cached model list merged with the built-in catalog only.
++	const seedVisionFromCache = (c: ModelsCache | null) => {
++		for (const [id, ok] of Object.entries(c?.vision ?? {})) {
++			if (!apiVisionById.has(id)) apiVisionById.set(id, ok);
++		}
++		for (const [id, n] of Object.entries(c?.names ?? {})) {
++			if (!apiNameById.has(id)) apiNameById.set(id, n);
++		}
++	};
+ 	if (!apiKey) {
+ 		const cache = readJSON<ModelsCache | null>(MODELS_CACHE_PATH, null);
++		seedVisionFromCache(cache);
+ 		const ids = new Set<string>(cache?.ids?.length ? cache.ids : []);
+ 		for (const m of KNOWN_MODELS) {
+ 			if (m.vision && !showVision) continue;
+@@ -254,7 +297,12 @@
+ 	if (apiKey) live = await fetchModelIds(apiKey, baseUrl);
+ 	const cache = readJSON<ModelsCache | null>(MODELS_CACHE_PATH, null);
+ 	if (live) {
+-		writeJSON(MODELS_CACHE_PATH, { fetchedAt: Date.now(), ids: live });
++		writeJSON(MODELS_CACHE_PATH, {
++			fetchedAt: Date.now(),
++			ids: live,
++			vision: Object.fromEntries(apiVisionById),
++			names: Object.fromEntries(apiNameById),
++		});
+ 	} else if (!cache?.ids?.length) {
+ 		console.warn(`[deepseek] /models fetch failed; using the built-in catalog.`);
+ 	} else {
+@@ -264,6 +312,7 @@
+ 	}
+ 	// Live ids win over the (pre-write) cache so brand-new models appear on the
+ 	// very first successful fetch instead of waiting for the next load.
++	seedVisionFromCache(cache);
+ 	const merged = live ?? cache?.ids ?? [];
+ 	const ids = new Set<string>(merged.length ? merged : []);
+ 	for (const m of KNOWN_MODELS) {
+@@ -449,7 +498,7 @@
+ 		statusUI.setStatus(BALANCE_STATUS_KEY, undefined);
+ 		return;
+ 	}
+-	statusUI.setStatus(BALANCE_STATUS_KEY, formatBalanceStatus(balance));
++	statusUI?.setStatus(BALANCE_STATUS_KEY, formatBalanceStatus(balance));
+ }
+ 
+ function startBalanceStatusTimer(tick: () => void): void {
+@@ -509,6 +558,18 @@
+ }
+ 
+ // ── Model definition builder ──────────────────────────────────────────
++// 图片输入能力判定优先级:
++//   1) /models 的 input_modalities (权威)
++//   2) KNOWN_MODELS 里的 vision 标记
++//   3) 兜底: id 里带 flash 的视为支持 (DeepSeek 官方 flash 线均支持图片,
++//      例如别名 deepseek-v4-flash 实际落到 deepseek-flash)
++function isVisionModel(id: string, known?: KnownModelDef): boolean {
++	const api = apiVisionById.get(id);
++	if (api !== undefined) return api;
++	if (known?.vision === true) return true;
++	return /flash/i.test(id);
++}
++
+ function prettyName(id: string): string {
+ 	return id
+ 		.replace(/^deepseek-/i, "DeepSeek ")
+@@ -540,9 +601,9 @@
+ 					: {};
+ 		return {
+ 			id,
+-			name: known?.name ?? prettyName(id),
++			name: known?.name ?? apiNameById.get(id) ?? prettyName(id),
+ 			reasoning: true, // 官方文档：思考模式默认打开，三个模型均支持
+-			input: known?.vision ? (["text", "image"] as ("text" | "image")[]) : (["text"] as ("text" | "image")[]),
++			input: isVisionModel(id, known) ? (["text", "image"] as ("text" | "image")[]) : (["text"] as ("text" | "image")[]),
+ 			cost: modelCost(id, period),
+ 			contextWindow: typeof ctx === "number" && ctx > 0 ? ctx : CONTEXT_WINDOW,
+ 			maxTokens: MAX_OUTPUT_TOKENS,
